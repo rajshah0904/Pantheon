@@ -2,6 +2,7 @@ import logging
 import os
 
 import alpaca_trade_api as tradeapi
+from alpaca_trade_api.rest import TimeFrame, TimeFrameUnit
 
 from models.signals import TradeDecision
 
@@ -195,6 +196,70 @@ async def get_positions() -> list[dict]:
     positions = await loop.run_in_executor(None, _fetch)
     logger.info("Alpaca positions: %d open", len(positions))
     return positions
+
+
+async def get_bars(ticker: str, limit: int = 25) -> list[dict]:
+    """
+    Fetch the most recent daily OHLCV bars for a ticker from Alpaca.
+    Feed: first value in ``ALPACA_DATA_FEED`` (comma-separated), default ``iex``.
+
+    Uses an explicit date range window sized to the requested limit (approximately
+    1.5× calendar days to account for weekends and holidays) so the returned
+    DataFrame contains at most `limit` trading days.
+
+    Args:
+        ticker: Stock ticker symbol (e.g. "AAPL")
+        limit: Approximate number of trading days to retrieve (default 25)
+
+    Returns:
+        List of dicts with keys: timestamp, open, high, low, close, volume
+        Sorted oldest-first. May contain slightly fewer rows than limit if
+        trading days are sparse in the window.
+
+    Raises:
+        RuntimeError: If bars cannot be retrieved from Alpaca
+    """
+    import asyncio
+    from datetime import date, timedelta
+
+    loop = asyncio.get_event_loop()
+
+    def _fetch():
+        client = get_client()
+        try:
+            # Use ~1.5× calendar days to cover weekends/holidays
+            end = date.today().isoformat()
+            start = (date.today() - timedelta(days=int(limit * 1.5) + 5)).isoformat()
+            feed = (os.getenv("ALPACA_DATA_FEED", "iex") or "iex").split(",")[0].strip() or "iex"
+            bars = client.get_bars(
+                ticker,
+                TimeFrame(1, TimeFrameUnit.Day),
+                start=start,
+                end=end,
+                feed=feed,
+            )
+            df = bars.df
+            if df.empty:
+                raise RuntimeError(f"No bars returned for {ticker}")
+            # Return only the most recent `limit` rows
+            df = df.tail(limit)
+            return [
+                {
+                    "timestamp": str(ts),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": int(row["volume"]),
+                }
+                for ts, row in df.iterrows()
+            ]
+        except Exception as exc:
+            raise RuntimeError(f"Failed to get bars for {ticker}: {exc}") from exc
+
+    result = await loop.run_in_executor(None, _fetch)
+    logger.debug("Fetched %d bars for %s", len(result), ticker)
+    return result
 
 
 async def close_position(ticker: str) -> dict:

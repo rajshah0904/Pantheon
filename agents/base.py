@@ -1,6 +1,7 @@
 import anthropic
 import json
 import logging
+import os
 from abc import ABC, abstractmethod
 from typing import TypeVar, Type
 
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 class BaseAgent(ABC):
     def __init__(self):
         self.client = anthropic.Anthropic()
-        self.model = "claude-sonnet-4-20250514"
+        self.model = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-6")
 
     async def call_llm(
         self,

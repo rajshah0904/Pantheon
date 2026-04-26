@@ -1,5 +1,20 @@
+"""
+Live Alpaca integration tests.
+
+Paper trading (default ALPACA_BASE_URL) still serves real market quotes and a
+funded paper balance — these tests are expected to pass when keys are set,
+not to fail merely because the account is paper.
+"""
+import os
+
 import pytest
-from data.alpaca import get_current_price, get_account
+
+from data.alpaca import get_account, get_current_price
+
+pytestmark = pytest.mark.skipif(
+    not os.getenv("ALPACA_API_KEY") or not os.getenv("ALPACA_SECRET_KEY"),
+    reason="ALPACA_API_KEY and ALPACA_SECRET_KEY required for live API tests",
+)
 
 
 @pytest.mark.asyncio

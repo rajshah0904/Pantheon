@@ -23,9 +23,13 @@ async def test_get_latest_10k():
 
 
 def test_parse_mda_section_extracts_content():
+    # parse_mda_section only accepts an Item 7 block when "Item 7." and "Management"
+    # appear on the same line, and the span to Item 8 is at least 5_000 chars (skips TOC).
+    filler = "Discussion of results and outlook. " * 200  # >5k chars
     mock_text = (
         "Some boilerplate text before the section.\n"
-        "ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS\n"
+        "ITEM 7. MANAGEMENT'S DISCUSSION AND ANALYSIS OF FINANCIAL CONDITION\n"
+        f"{filler}"
         "Revenue grew 15% year over year to $89.5 billion.\n"
         "Gross margin expanded to 45.2%.\n"
         "ITEM 8. FINANCIAL STATEMENTS\n"

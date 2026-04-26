@@ -1,8 +1,15 @@
+from __future__ import annotations
+
 import asyncio
 import logging
 import re
 
+import warnings
+
 import aiohttp
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 logger = logging.getLogger(__name__)
 
@@ -17,11 +24,51 @@ _COMPANY_FACTS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 _FILING_BASE_URL = "https://www.sec.gov/Archives/edgar/full-index/"
 _TICKER_CIK_URL = "https://www.sec.gov/files/company_tickers.json"
 
+# Module-level cache: populated once on first call, reused for all subsequent lookups
+_CIK_MAP: dict | None = None
+
+
+def _load_cik_map() -> dict:
+    """
+    Download and cache the full EDGAR ticker→CIK mapping.
+
+    Makes exactly one network request per process lifetime; every subsequent
+    call returns the in-memory dict instantly.
+
+    Returns:
+        dict mapping uppercase ticker symbol → zero-padded 10-digit CIK string
+    """
+    import requests
+
+    global _CIK_MAP
+    if _CIK_MAP is not None:
+        return _CIK_MAP
+
+    try:
+        resp = requests.get(
+            _TICKER_CIK_URL,
+            headers={"User-Agent": "Pantheon Trading System pantheon@example.com"},
+            timeout=15,
+        )
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Failed to fetch EDGAR ticker-CIK mapping: {exc}") from exc
+
+    data = resp.json()
+    _CIK_MAP = {
+        v["ticker"].upper(): str(v["cik_str"]).zfill(10)
+        for v in data.values()
+    }
+    logger.info("EDGAR CIK map loaded: %d tickers", len(_CIK_MAP))
+    return _CIK_MAP
+
 
 def get_cik_for_ticker(ticker: str) -> str:
     """
-    Look up the SEC CIK number for a given ticker symbol using EDGAR's
-    company_tickers.json endpoint.
+    Look up the SEC CIK number for a given ticker symbol.
+
+    Uses a module-level cache of company_tickers.json so the JSON is fetched
+    only once per process, regardless of how many tickers are looked up.
 
     Args:
         ticker: Stock ticker symbol (e.g. "AAPL")
@@ -33,27 +80,13 @@ def get_cik_for_ticker(ticker: str) -> str:
         ValueError: If the ticker is not found in EDGAR's registry
         RuntimeError: If the EDGAR API call fails
     """
-    import requests
-
-    try:
-        resp = requests.get(
-            _TICKER_CIK_URL,
-            headers={"User-Agent": "Pantheon Trading System pantheon@example.com"},
-            timeout=10,
-        )
-        resp.raise_for_status()
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Failed to fetch EDGAR ticker-CIK mapping: {exc}") from exc
-
-    data = resp.json()
+    cik_map = _load_cik_map()
     ticker_upper = ticker.upper()
-    for entry in data.values():
-        if entry.get("ticker", "").upper() == ticker_upper:
-            cik = str(entry["cik_str"]).zfill(10)
-            logger.info("CIK for %s: %s", ticker, cik)
-            return cik
-
-    raise ValueError(f"Ticker '{ticker}' not found in SEC EDGAR registry")
+    if ticker_upper not in cik_map:
+        raise ValueError(f"Ticker '{ticker}' not found in SEC EDGAR registry")
+    cik = cik_map[ticker_upper]
+    logger.info("CIK for %s: %s", ticker, cik)
+    return cik
 
 
 async def get_latest_10k(ticker: str) -> dict:
@@ -181,11 +214,13 @@ def parse_mda_section(raw_filing: str) -> str:
     """
     Extract the Management Discussion and Analysis section from a 10-K filing.
 
-    Searches for the ITEM 7 header and extracts text until ITEM 7A or ITEM 8,
-    whichever comes first. Handles common formatting variations.
+    Finds all occurrences of ITEM 7 headers and selects the one followed by
+    the most substantial content before ITEM 7A or ITEM 8 begins. This skips
+    table-of-contents entries (which match Item 7 but have almost no text before
+    the next item marker) and returns the actual MD&A body.
 
     Args:
-        raw_filing: Full plain-text content of the 10-K filing
+        raw_filing: Full plain-text content of the 10-K filing (HTML already stripped)
 
     Returns:
         Extracted MD&A section text, or the full filing if the section
@@ -194,61 +229,59 @@ def parse_mda_section(raw_filing: str) -> str:
     if not raw_filing:
         return ""
 
-    # Patterns for ITEM 7 start (MD&A) — handle various formatting styles
-    item7_patterns = [
-        r"ITEM\s+7[\.\s]+MANAGEMENT[''']?S?\s+DISCUSSION",
-        r"Item\s+7[\.\s]+Management[''']?s?\s+Discussion",
-        r"ITEM\s+7\b",
-    ]
+    # Section-header start: "Item 7." followed on the SAME LINE by "Management".
+    # With _strip_html's separator="\n", the real section header lands on one line
+    # ("Item 7. Management's Discussion…") while the TOC entry has "Item 7." on its
+    # own line (next line is the title text), so the TOC never matches this pattern.
+    _item7_start = re.compile(
+        r"^Item\s+7[. ]+Management",
+        re.IGNORECASE | re.MULTILINE,
+    )
 
-    # Patterns for ITEM 7A or ITEM 8 end boundary
-    end_patterns = [
-        r"ITEM\s+7A\b",
-        r"Item\s+7A\b",
-        r"ITEM\s+8[\.\s]",
-        r"Item\s+8[\.\s]",
-    ]
+    # End-boundary patterns anchored to line start so inline cross-references
+    # like "Item 8 of this Form 10-K" (mid-sentence) are never matched.
+    _item_end = re.compile(
+        r"^Item\s+7A\b|^Item\s+8[. ]",
+        re.IGNORECASE | re.MULTILINE,
+    )
 
-    start_match = None
-    for pattern in item7_patterns:
-        start_match = re.search(pattern, raw_filing, re.IGNORECASE)
-        if start_match:
-            break
+    _MIN_MDA_CHARS = 5_000
 
-    if not start_match:
+    best_mda = ""
+    for start_match in _item7_start.finditer(raw_filing):
+        start_pos = start_match.start()
+        search_region = raw_filing[start_pos:]
+
+        end_pos = len(search_region)
+        for end_match in _item_end.finditer(search_region[1:]):
+            candidate = end_match.start() + 1
+            if candidate >= _MIN_MDA_CHARS:
+                end_pos = candidate
+                break
+
+        mda = search_region[:end_pos].strip()
+        if len(mda) >= _MIN_MDA_CHARS:
+            best_mda = mda
+            break  # Use the first qualifying occurrence
+
+    if not best_mda:
         logger.warning("Could not locate ITEM 7 (MD&A) section — returning full text")
-        return raw_filing[:50_000]  # Return first 50k chars as fallback
+        return raw_filing[:50_000]
 
-    start_pos = start_match.start()
-    search_region = raw_filing[start_pos:]
-
-    end_pos = len(search_region)
-    for pattern in end_patterns:
-        end_match = re.search(pattern, search_region[100:], re.IGNORECASE)  # Skip the ITEM 7 header itself
-        if end_match:
-            candidate_end = end_match.start() + 100
-            if candidate_end < end_pos:
-                end_pos = candidate_end
-
-    mda = search_region[:end_pos].strip()
-    logger.info("MD&A section extracted | length=%d chars", len(mda))
-    return mda
+    logger.info("MD&A section extracted | length=%d chars", len(best_mda))
+    return best_mda
 
 
 def _strip_html(text: str) -> str:
-    """Remove HTML tags and normalize whitespace."""
-    # Remove HTML tags
-    text = re.sub(r"<[^>]+>", " ", text)
-    # Decode common HTML entities
-    text = (
-        text.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&nbsp;", " ")
-        .replace("&#160;", " ")
-        .replace("&quot;", '"')
-    )
-    # Collapse excessive whitespace
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r" {2,}", " ", text)
-    return text.strip()
+    """Remove HTML tags and normalize whitespace using BeautifulSoup + lxml.
+
+    Uses newline as the tag separator so that block-level elements (paragraphs,
+    headings, table cells) end up on separate lines.  This preserves enough
+    structure for section-header detection in parse_mda_section.
+    """
+    soup = BeautifulSoup(text, "lxml")
+    plain = soup.get_text(separator="\n")
+    plain = plain.replace("\xa0", " ")   # normalize non-breaking spaces
+    plain = re.sub(r"\n{3,}", "\n\n", plain)
+    plain = re.sub(r"[ \t]{2,}", " ", plain)
+    return plain.strip()
